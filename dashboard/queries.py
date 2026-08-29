@@ -89,7 +89,8 @@ def q_kpis_recorte(ano: str, rede: str, regiao: str | None, uf: str | None) -> p
 def q_ranking_uf(ano: str, rede: str) -> pd.DataFrame:
     """Objetivo: ranquear as UFs pela taxa de alfabetização no ano/rede
     selecionados, com a meta estadual e o status de atingimento para colorir
-    o ranking."""
+    o ranking. A meta estadual existe apenas na rede Pública (código 5); nas
+    demais redes `meta_uf` vem nula e o status é 'Sem meta'."""
     return run_query(
         f"""
         SELECT sigla_uf,
@@ -244,7 +245,8 @@ def q_tabela_detalhe(
 ) -> pd.DataFrame:
     """Objetivo: detalhar município a município o indicador, a meta, o status
     e os comparativos com UF e Brasil — base da tabela final do dashboard
-    (com busca por nome e limite de 5.000 linhas)."""
+    (com busca por nome e limite de 5.000 linhas). Os comparativos de UF e
+    Brasil são da mesma rede selecionada; o de Brasil é a média das UFs."""
     filtro_busca = (
         f"AND lower(nome_municipio) LIKE {sql_literal('%' + busca.lower() + '%')}"
         if busca else ""
@@ -262,7 +264,7 @@ def q_tabela_detalhe(
                media_portugues_municipio,
                percentual_participacao_municipio,
                taxa_alfabetizacao_uf,
-               taxa_alfabetizacao_brasil_oficial
+               taxa_alfabetizacao_brasil
         FROM {GOLD_TABLE}
         WHERE ano = {sql_literal(ano)}
           AND rede = {sql_literal(rede)}

@@ -29,6 +29,10 @@ VERMELHO_STATUS = "#d03b3b"
 CINZA_NEUTRO = "#898781"
 INK_SECUNDARIO = "#52514e"
 
+# Rede a que cada meta do Compromisso se refere.
+REDE_META_MUNICIPAL = "3"
+REDE_META_UF_BRASIL = "5"
+
 CORES_STATUS = {
     "Atingida": VERDE_STATUS,
     "Abaixo": VERMELHO_STATUS,
@@ -111,7 +115,9 @@ rede = st.sidebar.selectbox(
     redes_ano["rede"].tolist(),
     index=redes_ano["rede"].tolist().index("3") if "3" in redes_ano["rede"].tolist() else 0,
     format_func=lambda r: redes_ano.set_index("rede").loc[r, "rede_nome"],
-    help="A meta municipal do Compromisso refere-se à rede Municipal (código 3).",
+    help="A meta municipal do Compromisso refere-se à rede Municipal (código 3); "
+         "as metas de UF e Brasil, à rede Pública (código 5). Fora dessas redes o "
+         "status da meta correspondente é 'Sem meta'.",
 )
 
 regioes = ["Todas"] + sorted(dim_territorio["nome_regiao"].unique())
@@ -212,10 +218,18 @@ with col_nac:
 
 with col_rank:
     st.subheader(f"Ranking das UFs — {ano}")
-    st.caption(
-        "Taxa de alfabetização por UF na rede selecionada; a cor indica o atingimento "
-        "da meta estadual (referente à rede pública)."
-    )
+    if rede == REDE_META_UF_BRASIL:
+        st.caption(
+            "Taxa de alfabetização por UF na rede Pública; a cor indica o atingimento "
+            "da meta estadual, pactuada para essa mesma rede."
+        )
+    else:
+        st.caption(
+            "Taxa de alfabetização por UF na rede selecionada. A meta estadual do "
+            "Compromisso é pactuada apenas para a rede Pública (código 5), então aqui "
+            "todas as UFs aparecem como 'Sem meta' — selecione a rede Pública na barra "
+            "lateral para ver o atingimento."
+        )
     ranking = q_ranking_uf(ano, rede)
     if ranking.empty:
         st.info("Sem dados de UF para o recorte selecionado.")
@@ -483,8 +497,8 @@ else:
                 "Participação (%)", format="%.1f"),
             "taxa_alfabetizacao_uf": st.column_config.NumberColumn(
                 "Taxa da UF (%)", format="%.1f"),
-            "taxa_alfabetizacao_brasil_oficial": st.column_config.NumberColumn(
-                "Taxa Brasil (%)", format="%.1f"),
+            "taxa_alfabetizacao_brasil": st.column_config.NumberColumn(
+                "Taxa Brasil — média das UFs (%)", format="%.1f"),
         },
     )
     st.caption(
@@ -500,6 +514,7 @@ else:
 
 st.caption(
     "Fonte: INEP — Avaliação de Alfabetização (camada Gold "
-    f"`{GOLD_TABLE}`). A meta municipal refere-se à rede Municipal; metas de UF e "
-    "Brasil, à rede pública. 2023 não possui metas definidas ('Sem meta')."
+    f"`{GOLD_TABLE}`). A meta municipal existe apenas na rede Municipal (código 3) e "
+    "as metas de UF e Brasil apenas na rede Pública (código 5); nas demais redes a "
+    "coluna de meta é nula e o status é 'Sem meta'. 2023 não possui metas definidas."
 )

@@ -37,6 +37,7 @@ Projeto desenvolvido para o **Tech Challenge da Fase 2 da FIAP (IA Scientist)**,
       - [Estrutura de Pastas no S3](#estrutura-de-pastas-no-s3-gold)
       - [Configuração dos Serviços AWS](#configuracao-dos-servicos-aws-gold)
 - [Dashboard Executivo (camada de consumo)](#dashboard-executivo)
+- [Testes automatizados](#testes-automatizados)
 - [Tecnologias Utilizadas](#tecnologias-utilizadas)
 - [Decisões Arquiteturais](#decisoes-arquiteturais)
 - [Monitoramento da Pipeline](#monitoramento)
@@ -123,6 +124,18 @@ Os arquivos ficam armazenados no S3 sob o prefixo `s3://<BUCKET_NAME>/arquivos/`
 │       └── etl-silver.py
 |   └── gold/
 │       └── etl-gold.py
+├── tests/
+|   ├── conftest.py (sessão Spark local e carga dos scripts Glue por caminho)
+|   ├── test_silver_transformacoes.py (padronização, tipagem, domínios, deduplicação)
+|   ├── test_silver_qualidade.py (gate de qualidade da Silver e fail-fast)
+|   ├── test_gold_metricas.py (agregação de aluno, meta do ano, flags de atingimento)
+|   ├── test_gold_metas.py (cruzamento taxa × meta por rede e integridade dos joins)
+│   └── test_gold_qualidade.py (consistência entre tabelas e coerência do microdado)
+├── .github/
+|   └── workflows/
+│       └── testes.yml (CI: instala Java + Python e roda a suíte)
+├── requirements-dev.txt (pyspark e pytest para rodar os testes)
+├── pytest.ini (configuração do pytest)
 ├── .gitignore
 └── README.md
 ```
@@ -523,6 +536,7 @@ Job do **AWS Glue** que consome as entidades da camada Bronze, aplica limpeza, p
 - Deduplica pela chave de negócio da entidade (com log da diferença de volume)
 - Enriquece com as dimensões de apoio (UF e Município): `sigla_uf`, `nome_municipio`, `nome_uf`, `nome_regiao`
 - Adiciona colunas de auditoria: `_silver_processing_date`, `_silver_processing_timestamp`, `_silver_source_entity`, `_source_layer`, `_pipeline_stage`
+- Executa o **gate de qualidade** da entidade (completude, volume/unicidade/domínio/faixa e integridade referencial) **antes da escrita**: qualquer checagem de severidade `ERROR` interrompe o job
 - Salva em Parquet com `partitionBy("ano")` e `mode("overwrite")`
 - Destino: `s3://<BUCKET_NAME>/silver/<entidade>/ano=XXXX/`
 
@@ -560,6 +574,47 @@ Tratamentos correspondentes na Silver:
 - No `aluno`, `proficiencia` e `peso_aluno` são nulos apenas para alunos ausentes (`presenca=0`, ~13%); `alfabetizado` e `presenca` são tipados como inteiro (indicadores 0/1).
 - Os arquivos de origem estão em **UTF-8**.
 
+#### Qualidade de dados — gate com severidade e fail-fast
+
+As checagens são **declarativas**: cada entidade do dicionário `ENTITIES` carrega um bloco `quality` com os limiares, e o mesmo motor genérico as executa. Nenhum limiar fica espalhado no meio do código.
+
+Cada checagem tem **nome, entidade, severidade, valor observado, limite e resultado**, e ao final de cada entidade o job emite um relatório tabular consolidado nos logs do Glue (`RELATÓRIO DE QUALIDADE — Silver / <entidade>`), repetido ao final do job para todas as entidades processadas.
+
+| Severidade | Comportamento |
+|---|---|
+| `ERROR` | Interrompe o job com `RuntimeError` nomeando as checagens reprovadas, **antes** da escrita na Silver — o crawler e o dashboard não chegam a consumir a tabela |
+| `WARN` | Apenas registra no relatório; usado para nulos legitimamente esperados no dado |
+
+**Famílias cobertas na Silver:**
+
+| Família | Checagem | Regra |
+|---|---|---|
+| Completude | `completude:<coluna>` | % de nulos por coluna monitorada, contra `nulos_erro_pct` (ERROR) ou `nulos_aviso_pct` / `nulos_aviso_prefixo` (WARN) |
+| Volume | `volume_minimo` | contagem de linhas ≥ `min_rows` |
+| Unicidade | `unicidade_chave` | % de duplicidade na chave de negócio, medido **antes** da deduplicação, ≤ `max_dup_pct` |
+| Domínio | `dominio:<coluna>` | zero valores fora do conjunto declarado (`rede`, `serie`, `presenca`, `alfabetizado`) |
+| Faixa | `faixa:<coluna>` | zero valores fora do intervalo declarado |
+| Integridade referencial | `integridade:municipio` / `integridade:uf` | zero `id_municipio`/`sigla_uf` sem correspondência na dimensão de apoio |
+
+> A quarta família exigida — **consistência entre tabelas** — é verificada na camada **Gold**, onde os microdados de aluno e as tabelas de avaliação convivem no mesmo grão (ver [Qualidade de dados da Gold](#qualidade-gold)).
+
+**Limiares e sua calibração** (medidos sobre os CSVs de origem; os valores observados hoje passam com folga):
+
+| Limiar | Valor | Observado no dado | Motivação |
+|---|---|---|---|
+| `taxa_alfabetizacao`, `percentual_participacao`, `meta_alfabetizacao_*`, `proporcao_aluno_nivel_*` | faixa `[0, 100]` | dentro da faixa em 100% das linhas | são percentuais por definição |
+| `media_portugues`, `proficiencia` | faixa `[400, 1200]` (escala Saeb) | 578–905 | faixa larga de propósito: captura erro de escala/unidade, não outlier legítimo |
+| `ano` | faixa `[2019, 2035]` | 2023–2025 | captura erro de parse/digitação |
+| `peso_aluno` | faixa `[0, 10000]` | 0,095–142,5 | peso amostral nunca é negativo |
+| Nulos em colunas-chave (`ano`, `id_municipio`, `sigla_uf`, `rede`, `serie`, `id_aluno`, `presenca`, `alfabetizado`) | `0%` (ERROR) | 0% | são a chave e o eixo de todo o modelo |
+| Nulos em `proporcao_aluno_nivel_*` | `60%` (WARN) | 48,1% – 48,3% | ausência legítima de informação na fonte |
+| Nulos em `taxa_alfabetizacao` / `percentual_participacao` de `meta_uf` | `15%` (WARN) | 7,4% | UF sem taxa publicada no ano (RR em 2024) |
+| Nulos em `meta_alfabetizacao_*` de `meta_uf` | `20%` (WARN) | até 11,1% | meta não pactuada para todas as UFs |
+| Nulos em `taxa_alfabetizacao` / `nivel_alfabetizacao` / `meta_alfabetizacao_*` de `meta_municipio` | `5%` (WARN) | 1,1% – 2,2% | municípios sem meta pactuada |
+| Nulos em `proficiencia` / `peso_aluno` do `aluno` | `20%` (WARN) | 13,3% | ausentes não têm proficiência nem peso |
+| `min_rows` | 50 (uf), 5.000 (município), 1 (meta Brasil), 20 (meta UF), 1.000 (meta município), 100.000 (aluno) | 145 / 23.995 / 3 / 54 / 10.704 / 3.867.999 | protege contra truncamento e ingestão vazia |
+| `max_dup_pct` | 0% nas entidades batch; 20% no `aluno` | 0% em todas | o Kinesis é *at-least-once*: reentrega no `aluno` é absorvida pela deduplicação, mas acima de 20% indica reprocessamento indevido |
+
 #### Decodificação de domínios (`rede` e `serie`)
 
 A Silver decodifica os códigos do INEP em rótulos legíveis (`rede_nome`, `serie_nome`), **preservando sempre o código original** para rastreabilidade. As tabelas de referência são mantidas no próprio script (`REDE_MAP` / `SERIE_MAP`).
@@ -580,7 +635,7 @@ A Silver decodifica os códigos do INEP em rótulos legíveis (`rede_nome`, `ser
 |---|---|
 | 2 | 2º ano do Ensino Fundamental |
 
-> ⚠️ **Observação:** nas tabelas de **avaliação** `rede` chega como **código** (decodificado acima); nas tabelas de **meta** `rede` já vem como **texto** (`Pública`, `Municipal`) e é **preservado como está** (o valor textual não consta no de-para e o `COALESCE` mantém a origem). A conversão inversa (texto → código) não é aplicada nesta camada, pois `Pública` na meta não corresponde de forma única ao código `5` (Estadual e Municipal) ou `6` (Federal, Estadual e Municipal). Essa harmonização cabe à camada Gold.
+> ⚠️ **Observação:** nas tabelas de **avaliação** `rede` chega como **código** (decodificado acima); nas tabelas de **meta** `rede` vem como **texto** (`Pública`, `Municipal`) e é **preservado como está na Silver** (o valor textual não consta no de-para e o `COALESCE` mantém a origem). A conversão inversa (texto → código) **é aplicada na camada Gold**, imediatamente antes do cruzamento entre meta e avaliação — ver [Harmonização do domínio `rede`](#harmonizacao-rede).
 
 <a id="estrutura-de-pastas-no-s3-silver"></a>
 ### Estrutura de pastas no S3 — Silver
@@ -734,14 +789,73 @@ Job do **AWS Glue** que consome as tabelas tratadas da camada Silver, consolida 
 **O que faz:**
 - Recebe o nome do bucket via parâmetro de job `--BUCKET_NAME`
 - Lê as entidades da Silver disponíveis em `s3://<BUCKET_NAME>/silver/<entidade>/` (Parquet); exige `avaliacao_alfabetizacao_municipio` e `avaliacao_alfabetizacao_uf` (falha com erro claro se ausentes) e trata as demais como opcionais
-- Agrega os dados de aluno por `ano`, `id_municipio`, `serie` e `rede`, produzindo `alunos_total`, `alunos_presentes`, `alunos_alfabetizados`, `proporcao_presenca`, `taxa_alfabetizacao_observada` (% de alfabetizados entre os presentes), `proficiencia_media` e `proficiencia_media_ponderada` (por `peso_aluno`)
+- Agrega os dados de aluno por `ano`, `id_municipio`, `serie` e `rede`, produzindo `alunos_total`, `alunos_presentes`, `alunos_alfabetizados`, `proporcao_presenca`, `taxa_alfabetizacao_observada` (% de alfabetizados entre os presentes), `taxa_alfabetizacao_observada_ponderada` (a mesma taxa ponderada por `peso_aluno`), `proficiencia_media` e `proficiencia_media_ponderada` (por `peso_aluno`)
 - Harmoniza o domínio de `rede` entre aluno ({2,3,4}) e avaliação ({0,2,3,5}): os agregados de aluno são calculados também para as redes compostas `5` = Pública (2+3) e `0` = Total (todas), evitando joins sem correspondência
+- Converte a `rede` textual das tabelas de meta (`Municipal`, `Pública`) para o código INEP e **usa `rede` na chave dos três joins de meta**, de modo que a meta só seja comparada com a taxa da mesma rede de ensino
 - Unifica, em uma única linha por (ano, município, série, rede), as taxas e médias de português nas escalas município, UF e Brasil (`taxa_alfabetizacao_municipio`/`_uf`/`_brasil`, `media_portugues_*`), onde a visão Brasil é a média simples das UFs; a taxa nacional oficial do INEP é exposta em `taxa_alfabetizacao_brasil_oficial`
 - Resolve a **meta do ano da linha** a partir das colunas `meta_alfabetizacao_2024..2030` das tabelas de meta (`meta_alfabetizacao_municipio`/`_uf`/`_brasil`), junto com `percentual_participacao_*`
 - Classifica o atingimento com `meta_atingida_municipio`/`_uf`/`_brasil` (taxa realizada vs. meta do ano) e `meta_atingida_presenca_*` (presença observada vs. participação de referência); anos sem meta (ex.: 2023) recebem `Sem meta` e valores ausentes recebem `Sem dado`
 - Seleciona as colunas analíticas mais relevantes (incluindo a chave `id_municipio` IBGE) para consumo em dashboards e consultas
+- Executa o **gate de qualidade da Gold** (volume, domínio, faixa, consistência entre tabelas e coerência do microdado) **antes da escrita**: qualquer checagem de severidade `ERROR` interrompe o job
 - Adiciona colunas de auditoria: `_gold_processing_date`, `_gold_processing_timestamp`, `_gold_source_bucket` e `_pipeline_stage`
 - Salva em Parquet particionado por `ano` em `s3://<BUCKET_NAME>/gold/alfabetizacao_analise_output/`
+
+<a id="harmonizacao-rede"></a>
+#### Harmonização do domínio `rede` e o cruzamento com a meta
+
+As tabelas de **avaliação** trazem `rede` como código INEP; as de **meta**, como texto. Antes de qualquer join, a Gold converte o texto para o código:
+
+| Texto na tabela de meta | Código INEP |
+|---|---|
+| `Total` | `0` |
+| `Federal` | `1` |
+| `Estadual` | `2` |
+| `Municipal` | `3` |
+| `Privada` | `4` |
+| `Pública` | `5` |
+
+A comparação é feita por **chave normalizada** (minúscula e sem acento), de modo que `Pública`, `PÚBLICA` e ` publica ` chegam ao mesmo código. Valor **fora do de-para vira `NULL`** e gera aviso nos logs — nunca é forçado a um código arbitrário; a linha simplesmente deixa de cruzar com a avaliação.
+
+> **Por que `Pública` → `5`:** o único código de rede pública presente nas tabelas de avaliação é o `5` (*Pública — Estadual e Municipal*). O código `6` (*Pública — Federal, Estadual e Municipal*) não ocorre no dado, o que torna o mapeamento não ambíguo na prática.
+
+Com a rede harmonizada, os três joins de meta passam a ter `rede` na chave:
+
+| Join | Chave |
+|---|---|
+| meta do município | `ano, id_municipio, rede` |
+| meta da UF | `ano, sigla_uf, rede` |
+| meta do Brasil | `ano, rede` |
+
+**Consequência esperada (e correta):** como a meta municipal do Compromisso é pactuada apenas para a rede **Municipal (3)** e as metas de UF e Brasil apenas para a rede **Pública (5)**, as linhas das demais redes ficam **sem meta** e recebem o status `Sem meta`. Antes disso, a meta da rede Municipal era aplicada silenciosamente às linhas das redes Estadual, Pública e Total, produzindo um atingimento comparado entre redes diferentes.
+
+<a id="qualidade-gold"></a>
+#### Qualidade de dados da Gold — consistência entre tabelas
+
+O mesmo modelo de checagem da Silver (nome, entidade, severidade, observado, limite, resultado + relatório tabular + `RuntimeError` em caso de `ERROR`) roda na Gold **antes da escrita**, cobrindo a família que só é verificável aqui: **consistência entre tabelas**.
+
+| Checagem | Severidade | Regra |
+|---|---|---|
+| `volume_minimo` | ERROR | Gold com pelo menos 5.000 linhas |
+| `cobertura_avaliacao_municipio` | ERROR | a Gold tem **exatamente** o mesmo número de linhas da avaliação municipal: nenhum join pode multiplicar ou perder linha |
+| `join_validado` (em tempo de execução) | ERROR | cada lado direito de join é verificado como **único na chave** antes do join; caso contrário o job aborta nomeando o join |
+| `dominio:rede` / `faixa:<coluna>` | ERROR | domínio de `rede` e faixas de taxas, metas e proficiência na tabela final |
+| `rede_da_meta:<coluna>` | ERROR | cada coluna de meta só pode estar preenchida na rede a que a meta se refere (municipal em `rede='3'`; UF e Brasil em `rede='5'`) — é a guarda de regressão do cruzamento entre redes |
+| `consistencia_taxa:linhas_acima_de_1pp` | ERROR | ≤ 2% das linhas com divergência acima de 1 p.p. entre a taxa recalculada dos microdados e a publicada pelo INEP |
+| `consistencia_taxa:erro_absoluto_mediano` | ERROR | erro absoluto mediano ≤ 0,10 p.p. |
+| `consistencia_proficiencia:linhas_acima_de_2pts` | ERROR | ≤ 2% das linhas com divergência acima de 2 pontos entre `proficiencia_media_ponderada` e `media_portugues_municipio` |
+| `cobertura_microdado` | WARN | ≥ 90% das linhas da Gold com métricas de aluno |
+| `microdado:alfabetizado_versus_corte_saeb` | ERROR | entre os presentes com proficiência, `alfabetizado` equivale a `proficiencia ≥ 743` |
+| `microdado:ausente_com_proficiencia` / `:ausente_com_peso` / `:ausente_alfabetizado` | ERROR | aluno com `presenca = 0` não pode ter proficiência, peso nem estar alfabetizado |
+
+**Como a reconciliação foi calibrada.** A taxa publicada pelo INEP é **ponderada pelo peso amostral do aluno** — por isso a reconciliação usa `taxa_alfabetizacao_observada_ponderada` e não a taxa simples. No dado atual, comparando 23.193 chaves `ano × município × série × rede`:
+
+| Métrica | Taxa não ponderada | Taxa ponderada (usada no gate) |
+|---|---|---|
+| Erro absoluto mediano | 0,26 p.p. | **0,00 p.p.** |
+| p95 do erro absoluto | 2,42 p.p. | 0,05 p.p. |
+| Linhas acima de 1 p.p. | 17,4% | **0,43%** |
+
+Os limiares (2% das linhas acima de 1 p.p.; mediana ≤ 0,10 p.p.) ficam ~4,5× e ~25× acima do observado — folga suficiente para variação normal entre safras, mas apertada o bastante para detectar troca de metodologia, join errado ou perda de partição. A cauda residual (0,43% das linhas) concentra municípios pequenos, onde a reclassificação de rede entre a base de microdado e a tabela agregada desloca poucos alunos com peso alto.
 
 #### Dicionário de dados — `gold_alfabetizacao_analise_output`
 
@@ -766,7 +880,8 @@ Grão: **uma linha por `ano × município × série × rede`**.
 | `alunos_presentes` | bigint | Alunos que compareceram à prova | `sum(presenca)` |
 | `alunos_alfabetizados` | bigint | Alunos com proficiência ≥ 743 pontos Saeb | `sum(alfabetizado)` |
 | `proporcao_presenca` | double (%) | Presentes sobre o total | `presentes / total × 100` |
-| `taxa_alfabetizacao_observada` | double (%) | Alfabetizados entre os **presentes** | `alfabetizados / presentes × 100`; nula se ninguém presente |
+| `taxa_alfabetizacao_observada` | double (%) | Alfabetizados entre os **presentes** (contagem simples) | `alfabetizados / presentes × 100`; nula se ninguém presente |
+| `taxa_alfabetizacao_observada_ponderada` | double (%) | Alfabetizados entre os presentes, **ponderados pelo peso amostral** | `sum(peso_aluno × alfabetizado) / sum(peso_aluno) × 100`; replica a metodologia do indicador publicado e é a coluna usada na reconciliação com `taxa_alfabetizacao_municipio` |
 | `proficiencia_media` | double | Média Saeb dos presentes | `avg(proficiencia)` (ausentes têm proficiência nula na origem) |
 | `proficiencia_media_ponderada` | double | Média Saeb ponderada pelo peso amostral | `sum(proficiencia × peso_aluno) / sum(peso_aluno)` |
 
@@ -777,15 +892,23 @@ Grão: **uma linha por `ano × município × série × rede`**.
 | `taxa_alfabetizacao_municipio`, `taxa_alfabetizacao_uf` | double (%) | Indicador Criança Alfabetizada oficial | Tabelas de avaliação do INEP |
 | `media_portugues_municipio`, `media_portugues_uf` | double | Média de Língua Portuguesa (escala Saeb) | Tabelas de avaliação do INEP |
 | `taxa_alfabetizacao_brasil`, `media_portugues_brasil` | double | Referência nacional por `ano/serie/rede` | **Média simples das UFs** (aproximação — ver [Limitações](#limitacoes)) |
-| `taxa_alfabetizacao_brasil_oficial` | double (%) | Taxa nacional oficial do INEP (rede pública) | Tabela de meta Brasil |
+| `taxa_alfabetizacao_brasil_oficial` | double (%) | Taxa nacional oficial do INEP (rede pública) | Tabela de meta Brasil; preenchida apenas nas linhas de `rede = '5'` |
 
-**Metas e atingimento** (a meta do município refere-se à rede municipal; a de UF/Brasil, à rede pública)
+**Metas e atingimento**
+
+> ⚠️ **Em quais redes cada meta existe.** A meta municipal do Compromisso é pactuada para a rede **Municipal** e as metas de UF e Brasil para a rede **Pública**. Como `rede` faz parte da chave dos joins de meta, cada coluna de meta só é preenchida na sua rede; nas demais ela é `NULL` e a flag correspondente vale `Sem meta`.
+
+| Coluna | Rede em que existe | Demais redes |
+|---|---|---|
+| `meta_alfabetizacao_municipio`, `percentual_participacao_municipio` | `rede = '3'` (Municipal) | `NULL` → `meta_atingida_municipio` = `Sem meta` |
+| `meta_alfabetizacao_uf`, `percentual_participacao_uf` | `rede = '5'` (Pública) | `NULL` → `meta_atingida_uf` = `Sem meta` |
+| `meta_alfabetizacao_brasil`, `percentual_participacao_brasil`, `taxa_alfabetizacao_brasil_oficial` | `rede = '5'` (Pública) | `NULL` → `meta_atingida_brasil` = `Sem meta` |
 
 | Coluna | Tipo | Descrição | Origem / Regra |
 |---|---|---|---|
-| `meta_alfabetizacao_municipio` / `_uf` / `_brasil` | double (%) | **Meta do ano da linha** | Coluna `meta_alfabetizacao_<ano>` da tabela de meta; nula para anos sem meta (2023) |
-| `percentual_participacao_municipio` / `_uf` / `_brasil` | double (%) | Participação de referência na avaliação | Tabelas de meta |
-| `meta_atingida_municipio` / `_uf` / `_brasil` | string | `Atingida` \| `Abaixo` \| `Sem meta` \| `Sem dado` | Taxa realizada vs. meta do ano |
+| `meta_alfabetizacao_municipio` / `_uf` / `_brasil` | double (%) | **Meta do ano da linha** | Coluna `meta_alfabetizacao_<ano>` da tabela de meta, cruzada por `ano` + território + `rede`; nula para anos sem meta (2023) e para redes sem meta pactuada |
+| `percentual_participacao_municipio` / `_uf` / `_brasil` | double (%) | Participação de referência na avaliação | Tabelas de meta (mesma regra de rede) |
+| `meta_atingida_municipio` / `_uf` / `_brasil` | string | `Atingida` \| `Abaixo` \| `Sem meta` \| `Sem dado` | Taxa realizada vs. meta do ano; `Sem meta` tem precedência sobre `Sem dado` |
 | `meta_atingida_presenca_municipio` / `_uf` / `_brasil` | string | `Atingida` \| `Abaixo` \| `Sem meta` \| `Sem dado` | `proporcao_presenca` vs. participação de referência |
 
 **Auditoria**
@@ -962,6 +1085,46 @@ flowchart LR
 > `ATHENA_S3_OUTPUT`), as tecnologias e a descrição de cada seção estão no
 > **[README do dashboard](dashboard/README.md)**.
 
+<a id="testes-automatizados"></a>
+## 🧪 Testes automatizados
+
+A pipeline concentra regras delicadas em PySpark (derivação das redes compostas, ponderação pelo peso amostral, resolução da meta do ano, harmonização de domínios, gates de qualidade). Elas são cobertas por uma suíte **pytest** que roda contra uma `SparkSession` local, sem AWS.
+
+### Pré-requisitos
+
+- **Java 11** (a JVM sobre a qual o PySpark roda) com `JAVA_HOME` configurado
+- **Python 3.10** — mesma versão do AWS Glue 4.0
+- Dependências de desenvolvimento:
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+### Como rodar
+
+```bash
+# a partir da raiz do repositório
+pytest
+```
+
+> ℹ️ **Versão do PySpark.** O `requirements-dev.txt` fixa `pyspark==3.3.0`, que é o Spark do **AWS Glue 4.0** usado pela pipeline — é a versão que reproduz o comportamento de produção e a que roda no CI. Em **Python 3.14** essa versão não funciona (o `cloudpickle` do Spark 3.x estoura `RecursionError` na serialização); nesse caso instale `pyspark>=4.0` apenas para executar a suíte localmente, ciente de que a paridade com o Glue deixa de ser exata.
+
+### Estrutura e cobertura
+
+Os scripts de ETL têm hífen no nome (`etl-silver.py`, `etl-gold.py`) porque o deploy envia cada um isolado ao S3, então não são importáveis por `import`. O `tests/conftest.py` os carrega por caminho com `importlib`, o que só é possível porque **o bootstrap do Glue** (`getResolvedOptions`, `SparkContext`, `GlueContext`, `Job.init`) foi isolado em `bootstrap_glue()` e só é chamado sob `if __name__ == "__main__":`, com os imports de `awsglue` feitos dentro da função. As funções de transformação passam a depender apenas do `pyspark`.
+
+| Arquivo | O que cobre |
+|---|---|
+| `tests/test_silver_transformacoes.py` | `standardize_column_names` (acentos, caixa, espaços, prefixo técnico `_`), `empty_strings_to_null`, `cast_columns` (inclusive `id_municipio` mantido como texto com zeros à esquerda), `add_domain_labels` (código → rótulo e preservação do texto das metas) e `deduplicate` |
+| `tests/test_silver_qualidade.py` | O gate de qualidade aprova dado limpo e **falha com `RuntimeError`** em: coluna crítica 100% nula, `id_municipio` órfão da dimensão, `rede` fora do domínio, taxa fora da faixa e volume abaixo do mínimo; verifica também que `WARN` não interrompe o job e que a duplicidade é medida antes da deduplicação |
+| `tests/test_gold_metricas.py` | `aggregate_student_metrics`: rede `5` = soma de `2` + `3`, rede `0` = todas as redes, `proporcao_presenca`, taxa observada calculada só sobre presentes e nula quando não há presentes, e as médias ponderadas ignorando o peso do aluno ausente; `meta_do_ano` (inclusive ano sem coluna de meta); `add_goal_flag` nos quatro estados, com o limite de igualdade e a precedência de `Sem meta` |
+| `tests/test_gold_metas.py` | **Regressão do cruzamento entre redes**: com linhas nas redes 0/2/3/5 e meta apenas da rede Municipal, só a linha de `rede='3'` recebe `meta_alfabetizacao_municipio` e as demais ficam `Sem meta`; idem para UF e Brasil em `rede='5'`. Garante que os joins **não alteram a contagem de linhas**, testa a normalização texto → código (com acento, caixa e valor desconhecido → `NULL`) e o `join_validado` recusando chave duplicada |
+| `tests/test_gold_qualidade.py` | Gate da Gold: aprova Gold consistente e falha em divergência da taxa/proficiência recalculada acima da tolerância, `rede` fora do domínio, mudança na contagem de linhas, meta em rede indevida e incoerência do microdado (corte Saeb de 743 e ausente com proficiência/peso) |
+
+### Integração contínua
+
+O workflow [`.github/workflows/testes.yml`](.github/workflows/testes.yml) instala Java 11 e Python 3.10, valida a sintaxe de todos os scripts de ETL (`python -m py_compile`) e roda a suíte a cada `push` na `main`, a cada *pull request* e sob demanda.
+
 <a id="tecnologias-utilizadas"></a>
 ## 🛠️ Tecnologias Utilizadas
 
@@ -977,6 +1140,7 @@ flowchart LR
 | **Apache Parquet** | Formato colunar das três camadas | Compressão e leitura colunar reduzem armazenamento e o volume escaneado pelo Athena (menor custo por consulta) |
 | **Python 3** | Linguagem dos scripts (ETL, streaming, producer) e do dashboard | Padrão de mercado em engenharia de dados; API PySpark madura e legível |
 | **Streamlit + Plotly** | Dashboard executivo (camada de consumo) sobre a Gold | Cria uma aplicação web analítica em Python puro, sem front-end dedicado; consome o Athena via **awswrangler**, com cache de consultas e gráficos interativos |
+| **pytest + PySpark local** | Suíte de testes das regras de transformação e dos gates de qualidade | Executa as mesmas funções do Glue contra uma `SparkSession` local, sem custo de AWS, e roda automaticamente no GitHub Actions |
 
 <a id="decisoes-arquiteturais"></a>
 ## ⚖️ Decisões Arquiteturais
@@ -999,7 +1163,8 @@ Principais trade-offs avaliados na concepção da solução:
 Mecanismos de observabilidade implementados:
 
 - **Logs estruturados no CloudWatch**: todos os jobs usam `logging` com timestamp e nível (`/aws-glue/jobs/output`), incluindo volumes lidos/gravados por entidade.
-- **Relatório de qualidade de dados (Silver)**: a cada execução, o `data_quality_report` registra volume de registros, anos presentes e % de nulos nas colunas críticas de cada entidade; duplicidades removidas são logadas com a chave e a diferença de volume.
+- **Gate de qualidade de dados (Silver e Gold)**: a cada execução, cada camada emite um relatório tabular com nome, severidade, valor observado e limite de todas as checagens (completude, volume, unicidade, domínio, faixa, integridade referencial e consistência entre tabelas). Checagens de severidade `ERROR` **interrompem o job antes da escrita**, com `RuntimeError` nomeando as reprovadas — o crawler e o dashboard não chegam a consumir dado inconsistente; `WARN` apenas registra.
+- **Testes automatizados no CI**: a suíte `pytest` roda a cada `push`/PR (ver [Testes automatizados](#testes-automatizados)), protegendo as regras de negócio contra regressão antes do deploy.
 - **Execução bloqueante com estado**: o `deploy.sh` acompanha jobs e crawlers até a conclusão (`wait_job`/`wait_crawler`) e **falha imediatamente** com mensagem clara se um estado `FAILED/ERROR/TIMEOUT` ocorrer — nenhuma etapa roda sobre dado incompleto.
 - **Progresso do streaming**: `./deploy.sh streaming-status` mostra o volume ingerido na Bronze; o checkpoint no S3 garante retomada sem perda/duplicação após falhas.
 - **Validação pós-carga**: `./deploy.sh validate` executa consultas de sanidade no Athena (contagens, decodificação de domínios, distribuição de atingimento de metas na Gold).
@@ -1102,7 +1267,9 @@ Resultados extraídos da camada Gold (dados INEP 2023–2024, rede pública):
 
 - **Série histórica curta**: apenas 2023 e 2024 (2025 parcial nas metas nacionais) — insuficiente para modelos de tendência robustos.
 - **Metas anuais começam em 2024**: 2023 não tem meta comparável; a Gold sinaliza como `Sem meta` em vez de forçar comparação.
-- **Domínio de `rede` heterogêneo entre fontes**: avaliação usa códigos (0, 2, 3, 5), aluno usa (2, 3, 4) e metas usam texto (`Pública`/`Municipal`). A Gold harmoniza derivando as redes compostas 5 e 0 a partir dos microdados; as metas são associadas por recorte geográfico.
+- **Domínio de `rede` heterogêneo entre fontes**: avaliação usa códigos (0, 2, 3, 5), aluno usa (2, 3, 4) e metas usam texto (`Pública`/`Municipal`). A Gold harmoniza derivando as redes compostas 5 e 0 a partir dos microdados e convertendo o texto das metas para o código INEP. Como consequência, **a meta municipal existe apenas na rede 3 e as metas de UF/Brasil apenas na rede 5**: nas demais redes o status é `Sem meta`, e não uma comparação com a meta de outra rede.
+- **`Pública` mapeia para o código 5 por evidência, não por definição**: o INEP tem dois códigos de rede pública (5 e 6) e as tabelas de meta não distinguem qual deles usam; o 6 não ocorre em nenhuma tabela de avaliação, o que torna o mapeamento não ambíguo no dado atual — mas o de-para precisaria ser revisto se o código 6 passar a aparecer.
+- **A reconciliação entre microdado e indicador publicado tem cauda residual**: 0,43% das chaves divergem mais de 1 p.p. entre a taxa ponderada recalculada e a publicada, concentradas em municípios pequenos. O gate tolera essa fração (limite de 2%) em vez de mascarar a diferença.
 - **`taxa_alfabetizacao_brasil` é média simples das UFs** (as fontes não trazem pesos populacionais compatíveis); a referência oficial do INEP é exposta à parte em `taxa_alfabetizacao_brasil_oficial`.
 - **`proporcao_aluno_nivel_*` majoritariamente nulas na origem** — preservadas como ausência legítima, sem imputação.
 - **Reprocessamento completo (sem incremental)** — adequado ao volume atual; exigiria evolução para escala maior.

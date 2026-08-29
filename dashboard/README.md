@@ -142,7 +142,9 @@ flowchart LR
 - **Brasil: realizado × meta** — série anual da taxa oficial contra a meta
   pactuada.
 - **Ranking das UFs** — barras horizontais por taxa, coloridas pelo status da
-  meta estadual (Atingida / Abaixo / Sem meta / Sem dado).
+  meta estadual (Atingida / Abaixo / Sem meta / Sem dado). A meta estadual só
+  existe na rede Pública (código `5`); nas demais redes o ranking aparece como
+  `Sem meta`, e a legenda do gráfico orienta a troca de rede.
 - **Distribuição dos municípios por taxa** — histograma em faixas de 5 p.p., com
   linha de referência da meta nacional.
 - **Atingimento da meta por região** — barras 100% empilhadas do status por região.
@@ -250,6 +252,8 @@ primeira consulta de cada recorte vai ao Athena e as seguintes vêm do cache.
 ---
 
 > **Fonte dos dados:** INEP — Avaliação de Alfabetização (ALFA), camada Gold
-> `gold_alfabetizacao_analise_output`. A meta municipal refere-se à rede
-> Municipal; as metas de UF e Brasil, à rede pública. **2023 não possui metas
+> `gold_alfabetizacao_analise_output`. A meta municipal existe **apenas** na rede
+> Municipal (código `3`) e as metas de UF e Brasil **apenas** na rede Pública
+> (código `5`); nas demais redes a coluna de meta é nula e o status é `Sem meta`,
+> em vez de uma comparação entre redes diferentes. **2023 não possui metas
 > definidas** (status `Sem meta`).
